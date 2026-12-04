@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,6 +37,7 @@ type Systemd struct {
 	NoSwap bool
 	Log    *slog.Logger
 	exited chan string
+	mu     sync.Mutex // serializes slot creation, stop and startup sweep
 }
 
 func NewSystemd(template, jobsDir, runAs string, log *slog.Logger) *Systemd {
@@ -135,16 +137,63 @@ func (s *Systemd) makeJobTmp(ctx context.Context, jobDir string) error {
 	return nil
 }
 
-func (s *Systemd) Start(ctx context.Context, sp Spec) error {
-	jobDir := filepath.Join(s.JobsDir, sp.Name)
+// cloneJob uses a fresh directory inside the stable slot. Jobs sometimes leave
+// root-owned files behind; reusing the slot itself as cp's destination would
+// nest the template and leave run.sh missing. A new generation neither
+// reuses the old workspace nor needs privileged recursive cleanup.
+func (s *Systemd) cloneJob(ctx context.Context, name string) (string, error) {
+	if !validName(name) {
+		return "", fmt.Errorf("unsafe runner name %q", name)
+	}
 	if err := os.MkdirAll(s.JobsDir, 0o755); err != nil {
+		return "", err
+	}
+	slot := filepath.Join(s.JobsDir, name)
+	if err := os.MkdirAll(slot, 0o755); err != nil {
+		return "", err
+	}
+	fi, err := os.Lstat(slot)
+	if err != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("slot %s is not a plain directory", slot)
+	}
+	jobDir, err := os.MkdirTemp(slot, "work-")
+	if err != nil {
+		return "", err
+	}
+	if err := os.Chmod(jobDir, 0o755); err != nil {
+		_ = os.RemoveAll(jobDir)
+		return "", err
+	}
+	if out, err := exec.CommandContext(ctx, "cp", "-al", "--", s.Template+string(os.PathSeparator)+".", jobDir).CombinedOutput(); err != nil {
+		_ = os.RemoveAll(jobDir)
+		return "", fmt.Errorf("clone template: %w: %s", err, strings.TrimSpace(string(out)))
+	}
+	fi, err = os.Lstat(filepath.Join(jobDir, "run.sh"))
+	if err != nil || !fi.Mode().IsRegular() {
+		_ = os.RemoveAll(jobDir)
+		return "", fmt.Errorf("clone template: run.sh missing or not a regular file")
+	}
+	return jobDir, nil
+}
+
+func (s *Systemd) Start(ctx context.Context, sp Spec) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	jobDir, err := s.cloneJob(ctx, sp.Name)
+	if err != nil {
 		return err
 	}
-	// Hard links: the 600+ MB runner is "copied" in milliseconds.
-	if out, err := exec.CommandContext(ctx, "cp", "-al", s.Template, jobDir).CombinedOutput(); err != nil {
-		return fmt.Errorf("clone template: %w: %s", err, strings.TrimSpace(string(out)))
+	jit, err := os.OpenFile(filepath.Join(jobDir, ".jit"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		os.RemoveAll(jobDir)
+		return err
 	}
-	if err := os.WriteFile(filepath.Join(jobDir, ".jit"), []byte(sp.JITConfig), 0o600); err != nil {
+	_, err = jit.Write([]byte(sp.JITConfig))
+	closeErr := jit.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
 		os.RemoveAll(jobDir)
 		return err
 	}
@@ -176,6 +225,8 @@ func validName(name string) bool {
 }
 
 func (s *Systemd) Stop(ctx context.Context, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !validName(name) {
 		s.Log.Warn("refusing to stop runner with unsafe name", "name", name)
 		return nil
@@ -183,6 +234,7 @@ func (s *Systemd) Stop(ctx context.Context, name string) error {
 	args := append(append([]string{}, s.Elevate...), "systemctl", "stop", unitName(name))
 	if out, err := exec.CommandContext(ctx, args[0], args[1:]...).CombinedOutput(); err != nil {
 		s.Log.Debug("systemctl stop", "name", name, "out", strings.TrimSpace(string(out)))
+		return fmt.Errorf("stop runner %s: %w", name, err)
 	}
 	os.RemoveAll(filepath.Join(s.JobsDir, name))
 	return nil
@@ -191,6 +243,8 @@ func (s *Systemd) Stop(ctx context.Context, name string) error {
 // Sweep stops leftover runlight units and removes stale job directories from
 // a previous crashed run.
 func (s *Systemd) Sweep(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	args := append(append([]string{}, s.Elevate...), "systemctl", "list-units", "runlight-*.service",
 		"--plain", "--no-legend", "--all")
 	out, err := exec.CommandContext(ctx, args[0], args[1:]...).Output()
@@ -204,10 +258,28 @@ func (s *Systemd) Sweep(ctx context.Context) error {
 			continue
 		}
 		name := strings.TrimSuffix(f[0], ".service")
+		if !validName(name) {
+			continue
+		}
+		// A just-started unit may not yet have spawned Runner.Worker.
+		if len(f) >= 3 && (f[2] == "active" || f[2] == "activating" || f[2] == "reloading") {
+			live[name] = true
+			continue
+		}
 		// A restart of the daemon must never kill a job that is still
 		// running: leave units whose Runner.Worker is alive untouched.
 		worker := filepath.Join(s.JobsDir, name, "bin", "Runner.Worker")
-		if exec.CommandContext(ctx, "pgrep", "-f", worker).Run() == nil {
+		workers := []string{worker}
+		generations, _ := filepath.Glob(filepath.Join(s.JobsDir, name, "work-*", "bin", "Runner.Worker"))
+		workers = append(workers, generations...)
+		running := false
+		for _, worker := range workers {
+			if exec.CommandContext(ctx, "pgrep", "-f", worker).Run() == nil {
+				running = true
+				break
+			}
+		}
+		if running {
 			s.Log.Info("leaving running job from a previous daemon", "runner", name)
 			live[name] = true
 			continue
@@ -217,7 +289,7 @@ func (s *Systemd) Sweep(ctx context.Context) error {
 	}
 	entries, _ := os.ReadDir(s.JobsDir)
 	for _, e := range entries {
-		if !live[e.Name()] {
+		if validName(e.Name()) && !live[e.Name()] {
 			os.RemoveAll(filepath.Join(s.JobsDir, e.Name()))
 		}
 	}
