@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -128,5 +129,104 @@ func TestMakeJobTmpCreates0700(t *testing.T) {
 	}
 	if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o700 {
 		t.Fatalf("perm = %v, want 0700", fi.Mode().Perm())
+	}
+}
+
+func TestCloneJobWithStaleSlotUsesFreshGenerations(t *testing.T) {
+	if _, err := exec.LookPath("cp"); err != nil {
+		t.Skip("cp required")
+	}
+	root := t.TempDir()
+	template := filepath.Join(root, "runner")
+	jobs := filepath.Join(root, "jobs")
+	if err := os.MkdirAll(template, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(template, "run.sh"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(jobs, "runlight-1", "_work")
+	if err := os.MkdirAll(stale, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(stale, "preserve")
+	if err := os.WriteFile(marker, []byte("old job"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewSystemd(template, jobs, "unused", slog.New(slog.DiscardHandler))
+	first, err := s.cloneJob(context.Background(), "runlight-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := s.cloneJob(context.Background(), "runlight-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first == second {
+		t.Fatal("generations must be distinct")
+	}
+	for _, dir := range []string{first, second} {
+		if _, err := os.Stat(filepath.Join(dir, "run.sh")); err != nil {
+			t.Fatalf("missing top-level run.sh: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "_work", "preserve")); !os.IsNotExist(err) {
+			t.Fatal("new job inherited stale workspace")
+		}
+	}
+	if got, err := os.ReadFile(marker); err != nil || string(got) != "old job" {
+		t.Fatalf("stale data changed: %s %v", got, err)
+	}
+	if _, err := s.cloneJob(context.Background(), "../outside"); err == nil {
+		t.Fatal("unsafe name accepted")
+	}
+}
+
+func TestCloneJobFailsIfRunScriptMissing(t *testing.T) {
+	if _, err := exec.LookPath("cp"); err != nil {
+		t.Skip("cp required")
+	}
+	root := t.TempDir()
+	template := filepath.Join(root, "runner")
+	if err := os.Mkdir(template, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s := NewSystemd(template, filepath.Join(root, "jobs"), "unused", slog.New(slog.DiscardHandler))
+	if _, err := s.cloneJob(context.Background(), "runlight-1"); err == nil {
+		t.Fatal("missing run.sh accepted")
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "jobs", "runlight-1"))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("failed generation was not cleaned: %v %v", entries, err)
+	}
+}
+
+func TestSweepPreservesActiveUnitBeforeWorkerStarts(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix command fixture")
+	}
+	root := t.TempDir()
+	bin := filepath.Join(root, "bin")
+	jobs := filepath.Join(root, "jobs")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bin, "systemctl"), []byte("#!/bin/sh\nprintf '%s\\n' 'runlight-1.service loaded active running test'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, name := range []string{"runlight-1", "unrelated"} {
+		if err := os.MkdirAll(filepath.Join(jobs, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := NewSystemd("/tpl", jobs, "unused", slog.New(slog.DiscardHandler))
+	s.Elevate = nil
+	if err := s.Sweep(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"runlight-1", "unrelated"} {
+		if _, err := os.Stat(filepath.Join(jobs, name)); err != nil {
+			t.Fatalf("%s removed: %v", name, err)
+		}
 	}
 }
