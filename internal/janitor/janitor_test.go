@@ -30,6 +30,14 @@ func put(t *testing.T, root, rel string, size int, age time.Duration) string {
 	if err := os.Chtimes(p, mt, mt); err != nil {
 		t.Fatal(err)
 	}
+	// Fixtures use a fixed synthetic clock. Newly created parent directories
+	// otherwise keep the host's current mtime and appear newer than that clock,
+	// so age-based sweeps never select the supposedly old test trees.
+	for dir := filepath.Dir(p); dir != filepath.Clean(root); dir = filepath.Dir(dir) {
+		if err := os.Chtimes(dir, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return p
 }
 
