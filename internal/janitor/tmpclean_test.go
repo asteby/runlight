@@ -146,6 +146,9 @@ func TestTmpCleanNeverFollowsSymlinks(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 	j := newTmpJ(noneOpen, TmpRule{Root: root, Prefixes: []string{"go-link-"}, MinAge: time.Hour})
+	// Symlink creation sets its own mtime from the real clock; use a later
+	// synthetic clock so this fixture is old without touching its target.
+	j.now = func() time.Time { return time.Now().Add(24 * time.Hour) }
 	j.Once(context.Background())
 	if !exists(filepath.Join(target, "data.txt")) {
 		t.Fatal("symlink target contents were deleted")
