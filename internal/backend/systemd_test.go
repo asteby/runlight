@@ -153,6 +153,13 @@ func TestCloneJobWithStaleSlotUsesFreshGenerations(t *testing.T) {
 	if err := os.WriteFile(marker, []byte("old job"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The daemon may have no access to files left by a privileged job.
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(stale, 0); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(stale, 0o755)
+	}
 	s := NewSystemd(template, jobs, "unused", slog.New(slog.DiscardHandler))
 	first, err := s.cloneJob(context.Background(), "runlight-1")
 	if err != nil {
@@ -171,6 +178,11 @@ func TestCloneJobWithStaleSlotUsesFreshGenerations(t *testing.T) {
 		}
 		if _, err := os.Stat(filepath.Join(dir, "_work", "preserve")); !os.IsNotExist(err) {
 			t.Fatal("new job inherited stale workspace")
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(stale, 0o755); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if got, err := os.ReadFile(marker); err != nil || string(got) != "old job" {
